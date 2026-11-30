@@ -167,6 +167,10 @@ local function sendRepeats(run)
     for field, total in pairs(run.sums) do data[field] = total end
     data.repeats = run.repeats
     data.repeatedUntil = run.lastOccurredAt
+    -- The title still quotes one occurrence, so it says how many more it stands for.
+    if type(data.summary) == 'string' then
+        data.summary = ('%s (+%d more)'):format(data.summary, run.repeats)
+    end
 
     rollup.eventId = NewId()
     rollup.occurredAt = run.firstRepeatAt or run.template.occurredAt

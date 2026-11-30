@@ -101,6 +101,40 @@ class ShapingTests(unittest.TestCase):
         self.assertEqual(report[0].data.dropped, 50)
         self.assertEqual(report[0].actor.source, 7)
 
+    def test_a_summary_rides_in_data_and_a_rollup_counts_what_it_stands_for(self):
+        for _ in range(3):
+            self.lua.execute('''
+                LogEvent({ category = 'system', action = 'entity_wipe', summary = 'Timer wiped 4 vehicles',
+                    data = { vehicles = 4 } })
+            ''')
+        self.advance(20000)
+        rows = self.sent()
+        self.assertEqual(len(rows), 2)
+        self.assertEqual(rows[0].data.summary, 'Timer wiped 4 vehicles')
+        self.assertEqual(rows[0].data.vehicles, 4)
+        self.assertEqual(rows[1].data.summary, 'Timer wiped 4 vehicles (+2 more)')
+
+    def test_a_summary_without_data_still_arrives_and_a_bad_one_is_refused(self):
+        self.lua.execute("LogEvent({ category = 'system', action = 'note', summary = 'x' })")
+        self.assertEqual(self.sent()[0].data.summary, 'x')
+        refused = self.lua.eval("LogEvent({ category = 'system', action = 'note', summary = 5 })")
+        self.assertFalse(refused)
+        self.lua.execute(f"LogEvent({{ category = 'system', action = 'long', summary = ('y'):rep(500) }})")
+        self.assertEqual(len(self.sent()[1].data.summary), 200)
+
+    def test_a_summary_names_the_player_once(self):
+        self.lua.execute('''
+            LogEvent({ category = 'player', action = 'ooc', actor = 7, summary = 'OOC: "sit"' })
+            LogEvent({ category = 'player', action = 'wipe', actor = 7, summary = 'Player 7 wiped 4 vehicles' })
+            LogEvent({ category = 'system', action = 'timer', actor = 'Timer', summary = 'Wipe started' })
+        ''')
+        self.assertEqual([row.data.summary for row in self.sent()],
+            ['Player 7: OOC: "sit"', 'Player 7 wiped 4 vehicles', 'Wipe started'])
+
+    def test_a_long_summary_is_not_cut_inside_a_character(self):
+        self.lua.execute("LogEvent({ category = 'player', action = 'ooc', summary = 'a' .. ('\\u{1F62D}'):rep(100) })")
+        self.assertEqual(self.sent()[0].data.summary, 'a' + '\U0001F62D' * 49)
+
     def test_folding_can_be_turned_off(self):
         self.g.Config.coalesce.window = 0
         for _ in range(5): self.pay(10)

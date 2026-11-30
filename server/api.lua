@@ -2,6 +2,9 @@
 
 local transport
 
+-- The dashboard cuts a supplied title at 200 characters too.
+local SUMMARY_LENGTH = 200
+
 ---Built-in categories from the platform taxonomy.
 local CATEGORIES = {
     inventory = true, money = true, player = true, vehicle = true,
@@ -58,6 +61,23 @@ local function buildParty(value)
     return next(party) and party or nil
 end
 
+---A supplied title replaces the one the dashboard builds from the actor, so a
+---player's name goes in front unless the title already opens with it.
+---@param summary string|nil
+---@param actor table|nil
+---@return string|nil
+local function nameActor(summary, actor)
+    local playerId = actor and tonumber(actor.source)
+    if not summary or not playerId or playerId <= 0 or not actor.name then return summary end
+
+    local character = GetCharacterInfo(playerId)
+    for _, name in pairs({ actor.name, GetPlayerName(playerId), character and character.name }) do
+        if type(name) == 'string' and name ~= '' and summary:sub(1, #name) == name then return summary end
+    end
+
+    return ('%s: %s'):format(actor.name, summary)
+end
+
 ---Queues an event with an action and either a channel key or category.
 ---The dashboard applies category filtering.
 ---@param event table Needs `action`, plus `channel` or `category`.
@@ -69,6 +89,8 @@ function LogEvent(event)
     for _, field in ipairs({ 'context', 'data', 'fields' }) do
         if event[field] ~= nil and type(event[field]) ~= 'table' then return false end
     end
+
+    if event.summary ~= nil and type(event.summary) ~= 'string' then return false end
 
     local channel = event.channel
     local category = event.category
@@ -96,6 +118,17 @@ function LogEvent(event)
 
     local data = event.data
     if event.fields then data = FieldsToData(event.fields, data) end
+    data = data and BoundedCopy(data) or nil
+
+    -- The dashboard shows this sentence as the row's title, ahead of anything it
+    -- would build from the action, so a log says who did what without opening it.
+    local actor = buildParty(event.actor)
+    local summary = event.summary ~= '' and event.summary or nil
+    summary = ShortText(nameActor(summary, actor), SUMMARY_LENGTH)
+    if summary then
+        data = data or {}
+        data.summary = summary
+    end
 
     local payload = {
         eventId = event.eventId or NewId(),
@@ -104,10 +137,10 @@ function LogEvent(event)
         category = type(category) == 'string' and category or nil,
         action = action,
         severity = NormaliseSeverity(event.severity),
-        actor = buildParty(event.actor),
+        actor = actor,
         target = buildParty(event.target),
         context = next(context) and context or nil,
-        data = data and BoundedCopy(data) or nil,
+        data = data,
         correlationId = ShortText(event.correlationId),
         transactionId = ShortText(event.transactionId),
         sessionId = ShortText(event.sessionId),

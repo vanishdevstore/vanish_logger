@@ -57,6 +57,7 @@ class Runtime:
             local counter=0
             function NewId() counter=counter+1 return 'id-'..counter end
             function UtcNow() return '2026-09-05T00:00:00Z' end
+            function ValidText(v) return v end
             function Warn(...) end function Debug(...) end function LogError(...) end
             function CreateThread(fn) end function Wait(ms) end
             PerformHttpRequest=py_http SetTimeout=py_timer

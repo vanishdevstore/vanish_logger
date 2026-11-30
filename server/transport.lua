@@ -105,6 +105,14 @@ function Transport:Enqueue(event)
         return false
     end
 
+    -- Player names and chat can carry broken bytes of their own, and one such
+    -- event would hold up every event behind it.
+    local valid = ValidText(encoded)
+    if valid ~= encoded then
+        encoded = valid
+        event = json.decode(encoded)
+    end
+
     if #encoded > Limits.maxEventBytes then
         self.totals.dropped += 1
         self.unreportedDropped += 1

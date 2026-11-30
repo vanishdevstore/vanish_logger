@@ -5,6 +5,26 @@ All notable changes to this resource are documented here. This project follows
 `fxmanifest.lua` is the source of truth; merging a bump to `main` publishes a
 release.
 
+## 1.5.0
+
+### Added
+
+- Logging exports take an optional `summary`, the sentence the dashboard shows as
+  the row's title. It travels as `data.summary`, capped at 200 bytes, and a
+  folded run of repeats adds how many more occurrences the row stands for. A
+  non-string `summary` is refused like a non-table `data`. The acting player's
+  name is put in front unless the summary already opens with it, because the
+  dashboard shows it instead of its own title, so a row such as `OOC: "sit"`
+  would not say who spoke.
+
+### Fixed
+
+- Text is no longer cut in the middle of a character. Half an emoji in a chat
+  title made the signed body differ from the sent one, so the API answered 401 to
+  that batch forever, and the spool it was saved to no longer parsed at the next
+  start, which stopped sending altogether. Invalid bytes a script passes in are
+  replaced with `?` before the event is queued.
+
 ## 1.4.0
 
 ### Security
