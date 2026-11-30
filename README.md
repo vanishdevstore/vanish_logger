@@ -105,13 +105,17 @@ exports.vanish_logger:Log({
     actor = source,
     target = targetSource,
     data = { amount = 25000, account = 'bank' },
+    summary = 'Daniel sent Kayla $25,000',
 })
 ```
 
 `actor` and `target` take a server id and resolve identifiers and the current
 character for you, an ESX character identifier, a name, or a table if you
 already have them. `action` is normalised to snake_case, and `fields` takes
-Discord-style `{ name, value }` rows and flattens them into `data`. Categories are
+Discord-style `{ name, value }` rows and flattens them into `data`. `summary` is
+the sentence the dashboard shows as the row's title, up to 200 bytes; the acting
+player's name is put in front unless it already opens with it. Without a `summary`
+the dashboard builds the title from the action, actor, target and data. Categories are
 `inventory`, `money`, `player`, `vehicle`, `property`, `staff`, `security` and
 `system`; an unknown one is refused locally rather than costing a round trip.
 What a server actually stores is a dashboard setting — this resource does not

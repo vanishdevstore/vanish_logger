@@ -41,6 +41,40 @@ function NewId()
     return table.concat(parts)
 end
 
+---Cuts text to a byte limit without splitting a character. Half an emoji
+---changes when the body crosses into JavaScript to be signed, so the API
+---refuses the batch, and the spool no longer parses at the next start.
+---@param value string
+---@param maxLength number
+---@return string
+local function cutText(value, maxLength)
+    if #value <= maxLength then return value end
+    local last = maxLength
+    while last > 0 do
+        local following = value:byte(last + 1)
+        if following < 0x80 or following >= 0xC0 then break end
+        last -= 1
+    end
+    return value:sub(1, last)
+end
+
+---Swaps every byte that is not part of a valid UTF-8 character for "?".
+---@param value string
+---@return string
+function ValidText(value)
+    local parts, from = {}, 1
+    while true do
+        local length, invalidAt = utf8.len(value, from)
+        if length then break end
+        parts[#parts + 1] = value:sub(from, invalidAt - 1)
+        parts[#parts + 1] = '?'
+        from = invalidAt + 1
+    end
+    if from == 1 then return value end
+    parts[#parts + 1] = value:sub(from)
+    return table.concat(parts)
+end
+
 ---Truncates a string to the ingest field limit.
 ---@param value any
 ---@param maxLength? number
@@ -50,8 +84,7 @@ function ShortText(value, maxLength)
     if type(value) ~= 'string' then return nil end
     if value == '' then return nil end
     maxLength = maxLength or Limits.maxFieldLength
-    if #value > maxLength then return value:sub(1, maxLength) end
-    return value
+    return cutText(value, maxLength)
 end
 
 ---Bound metadata by depth, key count and string length.
@@ -65,7 +98,7 @@ function BoundedCopy(source, maxKeys, depth)
 
     local kind = type(source)
     if kind == 'string' then
-        return #source > Limits.maxStringLength and source:sub(1, Limits.maxStringLength) or source
+        return cutText(source, Limits.maxStringLength)
     end
     if kind == 'number' or kind == 'boolean' then return source end
     if kind ~= 'table' then return nil end
