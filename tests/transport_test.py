@@ -12,14 +12,68 @@ ROOT = Path(__file__).resolve().parents[1]
 def ordinary_lua(source):
     return re.sub(r'(?m)^(\s*)([\w.]+)\s*([+-])=\s*(.*)$', r'\1\2 = \2 \3 (\4)', source)
 
+def replay(lines):
+    """The record semantics of server/store.js, applied to a list of lines."""
+    live, flight, dropped = {}, None, 0
+    for line in lines:
+        if line == 'R':
+            live, flight, dropped = {}, None, 0
+        elif line.startswith('E '):
+            _, event_id, payload = line.split(' ', 2)
+            live[event_id] = payload
+        elif line.startswith('D '):
+            for event_id in line[2:].split(' '):
+                live.pop(event_id, None)
+                if flight and event_id in flight['ids']: flight = None
+        elif line.startswith('B '):
+            _, ids, body = line.split(' ', 2)
+            flight = {'ids': ids.split(','), 'body': body}
+        elif line.startswith('U '):
+            dropped = int(line[2:])
+    if flight and not all(event_id in live for event_id in flight['ids']): flight = None
+    return live, flight, dropped
+
+class FakeJournal:
+    """Stands in for store.js. disk['lines'] survives a restart."""
+    def __init__(self, lua, disk):
+        self.lua, self.disk = lua, disk
+        disk.setdefault('lines', [])
+        self.appends, self.takes, self.closes = [], [], []
+        self.loading = False
+        self.fail = False
+    def open(self, *_):
+        live, flight, dropped = replay(self.disk['lines'])
+        flight_ids = set(flight['ids']) if flight else set()
+        self.restored = [[i, p] for i, p in live.items() if i not in flight_ids]
+        self.meta = {'flight': flight, 'dropped': dropped}
+    def append(self, _, chunk):
+        if self.fail: raise RuntimeError('store.js is not running')
+        self.appends.append(chunk)
+        self.disk['lines'].extend(chunk.split('\n'))
+    def take(self, _, limit):
+        if self.loading: return self.lua.table_from({'state': 'loading'})
+        events, self.restored = self.restored[:int(limit)], self.restored[int(limit):]
+        self.takes.append(len(events))
+        reply = {'state': 'ready', 'events': events, 'done': not self.restored}
+        if self.meta is not None:
+            reply.update({k: v for k, v in self.meta.items() if v is not None})
+            self.meta = None
+        return self.lua.table_from(reply, recursive=True)
+    def close(self, _, chunk):
+        self.closes.append(chunk)
+        if chunk: self.disk['lines'].extend(chunk.split('\n'))
+        return self.lua.table_from({'ok': True})
+    def status(self, *_):
+        return self.lua.table_from({'phase': 'ready'})
+
 class Runtime:
-    def __init__(self, disk, max_queue=None, signing_secret=None):
+    def __init__(self, disk, max_queue=None, persistence=True, restore=True, signing_secret=None):
         self.lua = LuaRuntime(unpack_returned_tuples=True)
         self.disk = disk
         self.requests = []
         self.request_details = []
         self.timers = []
-        self.fail_storage = False
+        self.journal = FakeJournal(self.lua, disk)
         def plain(value):
             if hasattr(value, 'items'):
                 data = {k: plain(v) for k, v in value.items()}
@@ -27,15 +81,9 @@ class Runtime:
                     return [data[k] for k in sorted(data)]
                 return data
             return value
-        def save(data):
-            if self.fail_storage: return self.lua.table_from({'error': 'disk full'})
-            disk['data'] = data
-            return self.lua.table_from({'ok': True})
         g = self.lua.globals()
         g.py_encode = lambda value: json.dumps(plain(value), separators=(',', ':'))
         g.py_decode = lambda value: self.lua.table_from(json.loads(value), recursive=True)
-        g.py_save = save
-        g.py_load = lambda: self.lua.table_from(disk)
         def http(endpoint, callback, method, body, headers, options):
             self.requests.append((body, callback))
             self.request_details.append((endpoint, plain(headers), plain(options)))
@@ -55,27 +103,37 @@ class Runtime:
             signCalls={}
             function GetResourceMetadata() return '1.0.0' end
             local counter=0
-            function NewId() counter=counter+1 return 'id-'..counter end
+            function NewId() counter=counter+1 return ('%032d'):format(counter) end
             function UtcNow() return '2026-09-05T00:00:00Z' end
             function ValidText(v) return v end
             function Warn(...) end function Debug(...) end function LogError(...) end
             function CreateThread(fn) end function Wait(ms) end
             PerformHttpRequest=py_http SetTimeout=py_timer
-            exports={test={SavePendingLogs=function(_,v) return py_save(v) end,LoadPendingLogs=function() return py_load() end,
+            exports={test={
                 SignLogBatch=function(_,key) signCalls[#signCalls+1]='v1 '..key return {} end,
                 SignLogBatchV2=function(_,key,secret)
                     signCalls[#signCalls+1]='v2 '..key..' '..secret
                     return {['X-Vanishlogs-Key-Id']='prefix',['X-Vanishlogs-Signature']='v2=stub'}
                 end}}
         ''')
+        store = g.exports.test
+        store.OpenJournal = self.journal.open
+        store.AppendJournal = self.journal.append
+        store.TakeRestoredLogs = self.journal.take
+        store.CloseJournal = self.journal.close
+        store.JournalStatus = self.journal.status
         self.lua.execute((ROOT/'config.lua').read_text())
         g.Config.batch.maxEvents = 10
+        g.Config.persistence = persistence
         if max_queue is not None: g.Config.batch.maxQueue = max_queue
         self.lua.execute((ROOT/'server/limits.lua').read_text())
         for filename in ['queue.lua', 'transport.lua']:
             self.lua.execute(ordinary_lua((ROOT/'server'/filename).read_text()))
         self.lua.execute('t=Transport.new(); t:Start()')
         self.t = g.t
+        if restore: self.restore()
+    def restore(self):
+        self.lua.execute("while t.restoring and t:RestoreStep() ~= 'loading' do end")
     def event(self, name='stable'):
         self.lua.globals().event_id = name
         self.lua.execute("t:Enqueue({id=event_id,occurredAt='2026-09-05T00:00:00Z',category='system',action='test'})")
@@ -83,6 +141,12 @@ class Runtime:
     def sign_calls(self):
         calls = self.lua.globals().signCalls
         return [calls[i] for i in range(1, len(calls) + 1)]
+    def persist(self): self.lua.execute('t:WriteJournal()')
+    def stop(self): self.lua.execute('t:Stop()')
+    def queued_ids(self):
+        return [json.loads(payload)['id'] for payload in replay(self.disk['lines'])[0].values()]
+
+ACCEPTED_ONE = '{"accepted":1,"duplicates":0,"rejected":0}'
 
 class DeliveryTests(unittest.TestCase):
     def endpoint_runtime(self, endpoint, allow_local=False):
@@ -165,7 +229,8 @@ class DeliveryTests(unittest.TestCase):
                 runtime = self.endpoint_runtime(endpoint)
                 self.assertEqual(runtime.requests, [])
                 self.assertEqual(runtime.t.queue.Size(runtime.t.queue), 1)
-                self.assertIn('stable', runtime.disk['data'])
+                runtime.persist()
+                self.assertEqual(runtime.queued_ids(), ['stable'])
                 runtime.lua.globals().Config.signRequests = False
                 runtime.flush()
                 self.assertEqual(runtime.requests, [])
@@ -188,131 +253,146 @@ class DeliveryTests(unittest.TestCase):
             with self.subTest(endpoint=endpoint):
                 self.assertEqual(self.endpoint_runtime(endpoint, allow_local=True).requests, [])
 
+    def test_body_joins_the_queued_json_into_one_envelope(self):
+        runtime = Runtime({})
+        for name in ['one', 'two', 'three']: runtime.event(name)
+        runtime.flush()
+        body = json.loads(runtime.requests[0][0])
+        self.assertEqual([event['id'] for event in body['events']], ['one', 'two', 'three'])
+        self.assertEqual(body['v'], 1)
+        self.assertEqual(body['seq'], 1)
+        self.assertEqual(body['droppedSinceLast'], 0)
+
     def test_outage_then_restart_replays_exact_body(self):
         disk={}; first=Runtime(disk); first.event(); first.flush()
-        body,callback=first.requests[0]; callback(503,'unavailable')
+        body,callback=first.requests[0]; callback(503,'unavailable'); first.persist()
         second=Runtime(disk); self.assertEqual(second.t.recovered,1); second.flush()
         self.assertEqual(second.requests[0][0],body)
-        second.requests[0][1](202,'{"accepted":1,"duplicates":0,"rejected":0}')
+        second.requests[0][1](202,'{"accepted":0,"duplicates":1,"rejected":0}'); second.persist()
         third=Runtime(disk); self.assertEqual(third.t.recovered,0)
-    def test_disk_failure_still_sends_and_reports_the_storage_error(self):
-        runtime=Runtime({}); runtime.fail_storage=True; runtime.event(); runtime.flush()
-        self.assertEqual(len(runtime.requests),1)
-        self.assertIsNotNone(runtime.t.storageError)
-        self.assertTrue(runtime.t.dirty)
-        self.assertFalse(runtime.t.storageBlocked)
-    def test_failed_write_is_retried_and_a_healed_disk_clears_the_error(self):
-        runtime=Runtime({}); runtime.fail_storage=True; runtime.event(); runtime.flush()
-        saves=self.count_saves(runtime)
-        runtime.lua.execute('t:Flush(false)')
-        self.assertEqual(len(saves),1)
-        self.assertIsNone(runtime.t.storageError)
-        self.assertFalse(runtime.t.dirty)
-    def test_storage_warning_is_rate_limited(self):
-        runtime=Runtime({}); runtime.fail_storage=True
-        warnings=[]
-        runtime.lua.globals().Warn=lambda *args: warnings.append(args)
-        runtime.event(); runtime.flush()
-        for _ in range(5): runtime.lua.execute('t.dirty=true; t:Checkpoint()')
-        self.assertEqual(len(warnings),1)
-        runtime.lua.execute('function GetGameTimer() return 100000 + 60000 end')
-        runtime.lua.execute('t:Checkpoint()')
-        self.assertEqual(len(warnings),2)
-    def test_blocked_spool_still_sends_nothing(self):
-        disk={'data':json.dumps({'v':1,'queued':[],'dropped':-1})}
-        runtime=Runtime(disk); runtime.event(); runtime.flush()
-        self.assertTrue(runtime.t.storageBlocked)
-        self.assertEqual(runtime.requests,[])
-    def test_one_flush_and_its_receipt_write_the_spool_twice(self):
-        runtime=Runtime({}); saves=self.count_saves(runtime)
-        runtime.event(); runtime.flush()
-        self.assertEqual(len(saves),1)
-        runtime.requests[0][1](202,'{"accepted":1,"duplicates":0,"rejected":0}')
-        self.assertEqual(len(saves),2)
+
+    def test_sent_and_rejected_batches_leave_the_journal(self):
+        disk = {}
+        runtime = Runtime(disk)
+        runtime.event('sent'); runtime.flush()
+        runtime.requests[0][1](202, ACCEPTED_ONE)
+        runtime.event('rejected'); runtime.flush()
+        runtime.requests[1][1](422, 'invalid')
+        runtime.event('waiting'); runtime.persist()
+        self.assertEqual(runtime.queued_ids(), ['waiting'])
+
+    def test_journal_failure_still_sends_and_reports_the_storage_error(self):
+        runtime = Runtime({}); runtime.journal.fail = True
+        runtime.event(); runtime.persist(); runtime.flush()
+        self.assertEqual(len(runtime.requests), 1)
+        self.assertIsNotNone(runtime.t.Status(runtime.t).storageError)
+        runtime.event('later'); runtime.persist()
+        self.assertEqual(len(runtime.journal.appends), 0)
+
+    def test_persistence_off_never_touches_storage(self):
+        runtime = Runtime({}, persistence=False)
+        runtime.event(); runtime.persist(); runtime.flush(); runtime.stop()
+        self.assertEqual(runtime.disk['lines'], [])
+        self.assertEqual(runtime.journal.appends + runtime.journal.closes, [])
+        self.assertEqual(len(runtime.requests), 1)
+
+    def test_an_outage_never_hands_storage_the_whole_queue(self):
+        # A full queue during an outage used to be serialised and rewritten on
+        # the server thread every 10 s: about 270 ms with 5000 events queued.
+        runtime = Runtime({})
+        runtime.lua.globals().Config.retry.baseDelay = 60000
+        runtime.lua.execute('function GetGameTimer() return clock or 100000 end')
+        for i in range(5000): runtime.event(f'backlog{i}')
+        runtime.persist()
+        runtime.flush(); runtime.requests[0][1](503, 'unavailable')
+        before = len(runtime.journal.appends)
+        for cycle in range(50):
+            runtime.lua.globals().clock = 100000 + cycle * 2000
+            for i in range(5): runtime.event(f'c{cycle}-{i}')
+            runtime.lua.execute('t:Flush(false)')
+            runtime.persist()
+        chunks = runtime.journal.appends[before:]
+        self.assertEqual(len(chunks), 50)
+        self.assertLess(max(len(chunk) for chunk in chunks), 2000)
+        self.assertEqual(runtime.t.queue.Size(runtime.t.queue), 5000)
+
+    def test_a_burst_during_a_slow_request_journals_each_event_once(self):
+        runtime = Runtime({})
+        for i in range(10): runtime.event(f'warm{i}')
+        self.assertTrue(runtime.t.sending)
+        runtime.persist()
+        for i in range(500): runtime.event(f'burst{i}')
+        runtime.persist()
+        lines = runtime.journal.appends[-1].split('\n')
+        self.assertEqual(sum(line.startswith('E ') for line in lines), 500)
+        self.assertFalse(any(line.startswith('B ') for line in lines))
+
     def test_timeout_retries_and_ignores_late_old_callback(self):
         runtime=Runtime({}); runtime.event(); runtime.flush()
         old=runtime.requests[0][1]; runtime.timers[0](); runtime.flush()
         self.assertEqual(len(runtime.requests),2)
-        old(202,'{"accepted":1,"duplicates":0,"rejected":0}')
+        old(202,ACCEPTED_ONE)
         self.assertIsNotNone(runtime.t.inFlight)
         runtime.requests[1][1](202,'{"accepted":0,"duplicates":1,"rejected":0}')
         self.assertIsNone(runtime.t.inFlight)
     def test_invalid_success_receipt_is_not_acknowledged(self):
         runtime=Runtime({}); runtime.event(); runtime.flush(); runtime.requests[0][1](200,'html')
         self.assertIsNotNone(runtime.t.inFlight)
-    def test_queue_overflow_is_bounded_and_counted(self):
-        runtime=Runtime({}); runtime.lua.globals().Config.batch.maxQueue=2
+    def test_queue_overflow_is_bounded_counted_and_journaled(self):
+        disk={}; runtime=Runtime(disk); runtime.lua.globals().Config.batch.maxQueue=2
         for name in ['one','two','three']: runtime.event(name)
         self.assertEqual(runtime.t.queue.Size(runtime.t.queue),2)
         self.assertEqual(runtime.t.totals.dropped,1)
-    def test_shutdown_checkpoints_unsent_events(self):
-        disk={}; runtime=Runtime(disk); runtime.event(); runtime.lua.execute('t:Stop()')
+        runtime.persist()
+        self.assertEqual(runtime.queued_ids(),['two','three'])
+        self.assertEqual(replay(disk['lines'])[2],1)
+
+    def test_shutdown_saves_unsent_events(self):
+        disk={}; runtime=Runtime(disk); runtime.event(); runtime.stop()
         restored=Runtime(disk); self.assertEqual(restored.t.recovered,1)
 
-    def count_saves(self, runtime):
-        saves = []
-        def save(_, data):
-            saves.append(len(data))
-            runtime.disk['data'] = data
-            return runtime.lua.table_from({'ok': True})
-        runtime.lua.globals().exports.test.SavePendingLogs = save
-        return saves
-
-    def test_a_burst_during_a_slow_request_does_not_rewrite_the_spool_per_event(self):
-        # A busy server fills the queue while one request is still out. Each of
-        # these events used to serialise the whole queue to disk on the server
-        # thread: 801 rewrites for 1000 events.
-        runtime = Runtime({})
-        for i in range(10): runtime.event(f'warm{i}')
-        self.assertTrue(runtime.t.sending)
-        saves = self.count_saves(runtime)
-        for i in range(500): runtime.event(f'burst{i}')
-        self.assertLessEqual(len(saves), 1)
-
-    def test_an_outage_rewrites_the_spool_on_an_interval(self):
-        runtime = Runtime({})
-        runtime.lua.globals().Config.retry.baseDelay = 60000
-        runtime.event()
-        runtime.flush()
-        runtime.requests[0][1](503, 'unavailable')
-        saves = self.count_saves(runtime)
-        for i in range(30): runtime.event(f'e{i}')
-        runtime.lua.execute('t:Flush(false)')
-        self.assertEqual(len(saves), 0)
-        runtime.lua.execute('function GetGameTimer() return 100000 + Config.batch.idleCheckpointInterval end')
-        runtime.lua.execute('t:Flush(false)')
-        self.assertEqual(len(saves), 1)
-
-    def test_shutdown_checkpoints_even_while_a_request_is_in_flight(self):
+    def test_shutdown_saves_events_even_while_a_request_is_in_flight(self):
         disk = {}
         runtime = Runtime(disk)
         for i in range(10): runtime.event(f'warm{i}')
         runtime.event('late')
-        runtime.lua.execute('t:Stop()')
-        self.assertIn('late', disk['data'])
+        runtime.stop()
+        self.assertIn('late', runtime.journal.closes[-1])
+        restored = Runtime(disk)
+        self.assertEqual(restored.t.recovered, 11)
 
     def test_fractional_receipt_does_not_discard_the_batch(self):
         runtime=Runtime({}); runtime.event(); runtime.flush()
         runtime.requests[0][1](202,'{"accepted":0.5,"duplicates":0.5,"rejected":0}')
         self.assertIsNotNone(runtime.t.inFlight)
         self.assertEqual(runtime.t.totals.sent,0)
-    def test_malformed_snapshot_preserved_and_sending_blocked(self):
-        snapshots = [
-            {'v':1,'queued':[{'payload':{},'bytes':'bad'}]},
-            {'v':1,'queued':[],'flight':{'body':'{}','count':1}},
-            {'v':1,'queued':[],'dropped':-1},
-        ]
-        for snapshot in snapshots:
-            with self.subTest(snapshot=snapshot):
-                original=json.dumps(snapshot); disk={'data':original}; runtime=Runtime(disk)
-                runtime.event(); runtime.flush()
-                self.assertTrue(runtime.t.storageBlocked)
-                self.assertEqual(runtime.requests,[])
-                self.assertEqual(disk['data'],original)
+
+    def test_restore_is_taken_in_slices(self):
+        disk = {}
+        first = Runtime(disk)
+        for i in range(1000): first.event(f'e{i}')
+        first.persist()
+        second = Runtime(disk)
+        self.assertEqual(second.t.recovered, 1000)
+        self.assertGreaterEqual(len(second.journal.takes), 4)
+        self.assertLessEqual(max(second.journal.takes), 250)
+
+    def test_nothing_is_sent_until_the_restore_finishes(self):
+        disk = {}
+        first = Runtime(disk); first.event('old'); first.persist()
+        second = Runtime(disk, restore=False)
+        second.journal.loading = True
+        second.event('new'); second.flush()
+        self.assertEqual(second.requests, [])
+        second.journal.loading = False
+        second.restore(); second.flush()
+        body = json.loads(second.requests[0][0])
+        self.assertEqual([event['id'] for event in body['events']], ['old', 'new'])
+
     def test_restored_queue_obeys_reduced_limit_and_reports_drops(self):
         disk={}; runtime=Runtime(disk)
         for name in ['one','two','three']: runtime.event(name)
-        runtime.lua.execute('t:Checkpoint()')
+        runtime.persist()
         restored=Runtime(disk,max_queue=2)
         self.assertEqual(restored.t.queue.Size(restored.t.queue),2)
         self.assertEqual(restored.t.totals.dropped,1)

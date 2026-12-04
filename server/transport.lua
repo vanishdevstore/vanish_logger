@@ -6,42 +6,39 @@ Transport.__index = Transport
 
 local MAX_INT = 9007199254740991
 
+-- Events handed over per tick while a restart restores the journal.
+local RESTORE_SLICE = 250
+
+-- ms between journal hand-offs; a crash loses at most this much.
+local JOURNAL_INTERVAL = 500
+
 local function nonnegativeInteger(value)
     return type(value) == 'number' and value >= 0 and value <= MAX_INT and value % 1 == 0
 end
 
----Validate the snapshot before replay. Invalid snapshots remain on disk.
-local function validSnapshot(snapshot)
-    if type(snapshot) ~= 'table' or snapshot.v ~= 1 or type(snapshot.queued) ~= 'table'
-        or not nonnegativeInteger(snapshot.dropped or 0) then return false end
-    local count = 0
-    for index, item in pairs(snapshot.queued) do
-        if not nonnegativeInteger(index) or index < 1 or index > #snapshot.queued
-            or type(item) ~= 'table' or type(item.payload) ~= 'table'
-            or not nonnegativeInteger(item.bytes) or item.bytes < 1 then return false end
-        count = count + 1
-    end
-    if count ~= #snapshot.queued then return false end
-    if snapshot.flight ~= nil then
-        local flight = snapshot.flight
-        if type(flight) ~= 'table' or type(flight.body) ~= 'string'
-            or not nonnegativeInteger(flight.count) or flight.count < 1 then return false end
-        local ok, body = pcall(json.decode, flight.body)
-        if not ok or type(body) ~= 'table' or type(body.events) ~= 'table'
-            or #body.events ~= flight.count then return false end
-    end
-    return true
+---The journal lives in server/store.js, which does all disk work off the
+---server thread. Nothing here may cost more than the records it hands over.
+local function journalStore()
+    return exports[GetCurrentResourceName()]
 end
 
 ---@return table
 function Transport.new()
     math.randomseed(os.time() + GetGameTimer())
+    local bootId = NewId()
 
     return setmetatable({
         queue = Queue.new(),
-        dirty = false,
+        journal = {},
+        journalOpen = false,
+        journalFailed = false,
+        journaledDropped = 0,
+        restoring = false,
+        restoredItems = nil,
+        restoredFlight = nil,
+        eventPrefix = bootId:sub(1, 12) .. '-',
+        eventSerial = 0,
         storageError = nil,
-        storageBlocked = false,
         recovered = 0,
         queuedBytes = 0,
         running = false,
@@ -51,7 +48,7 @@ function Transport.new()
         nextAttemptAt = 0,
         attemptSerial = 0,
         activeAttempt = nil,
-        bootId = NewId(),
+        bootId = bootId,
         sequence = 0,
         lastSuccessAt = nil,
         lastError = nil,
@@ -107,11 +104,7 @@ function Transport:Enqueue(event)
 
     -- Player names and chat can carry broken bytes of their own, and one such
     -- event would hold up every event behind it.
-    local valid = ValidText(encoded)
-    if valid ~= encoded then
-        encoded = valid
-        event = json.decode(encoded)
-    end
+    encoded = ValidText(encoded)
 
     if #encoded > Limits.maxEventBytes then
         self.totals.dropped += 1
@@ -121,32 +114,36 @@ function Transport:Enqueue(event)
         return false
     end
 
-    local _, droppedItem = self.queue:Push(
-        { payload = event, bytes = #encoded + 1 },
-        Config.batch.maxQueue
-    )
-    if droppedItem then
-        self.queuedBytes = math.max(0, self.queuedBytes - (droppedItem.bytes or 0))
-        self.totals.dropped += 1
-    end
-    self.queuedBytes += #encoded + 1
+    self.eventSerial += 1
+    local item = { id = self.eventPrefix .. self.eventSerial, json = encoded, bytes = #encoded + 1 }
+    self.queue:Push(item, math.huge)
+    self.queuedBytes += item.bytes
     self.totals.queued += 1
-    self.dirty = true
-    while self.queuedBytes > (Config.batch.maxQueueBytes or 8388608) and self.queue:Size() > 0 do
-        local discarded = self.queue:Pop()
-        self.queuedBytes = math.max(0, self.queuedBytes - discarded.bytes)
-        self.queue.dropped += 1
-        self.totals.dropped += 1
-    end
+    self:Journal('E ' .. item.id .. ' ' .. encoded)
+    self:TrimQueue()
 
-    -- Flush early on a burst rather than waiting out the interval, but only
-    -- when a request can go out: otherwise a flush just rewrites the spool,
-    -- and on a busy server that was a full-queue disk write per event.
+    -- Flush early on a burst rather than waiting out the interval.
     if self.queue:Size() >= Config.batch.maxEvents and self:ReadyToSend() then
         self:Flush(false)
     end
 
     return true
+end
+
+---Drops and counts the oldest events past either queue limit.
+function Transport:TrimQueue()
+    local maxQueue = Config.batch.maxQueue
+    local maxBytes = Config.batch.maxQueueBytes or 8388608
+    local discarded
+    while self.queue:Size() > 0 and (self.queue:Size() > maxQueue or self.queuedBytes > maxBytes) do
+        local item = self.queue:Pop()
+        self.queuedBytes = math.max(0, self.queuedBytes - item.bytes)
+        self.queue.dropped += 1
+        self.totals.dropped += 1
+        discarded = discarded or {}
+        discarded[#discarded + 1] = item.id
+    end
+    if discarded then self:Journal('D ' .. table.concat(discarded, ' ')) end
 end
 
 ---Builds the next request body from the queue.
@@ -156,9 +153,10 @@ function Transport:BuildFlight()
     local wrapped = self.queue:PopBatch(math.min(Config.batch.maxEvents, Limits.maxBatchSize), budget)
     if #wrapped == 0 then return nil end
 
-    local events, bytes = {}, 0
+    local events, ids, bytes = {}, {}, 0
     for index = 1, #wrapped do
-        events[index] = wrapped[index].payload
+        events[index] = wrapped[index].json
+        ids[index] = wrapped[index].id
         bytes += wrapped[index].bytes
     end
     self.queuedBytes = math.max(0, self.queuedBytes - bytes)
@@ -172,19 +170,23 @@ function Transport:BuildFlight()
         seq = self.sequence,
         sentAt = UtcNow(),
         droppedSinceLast = self.queue:TakeDropped() + self.unreportedDropped,
-        events = events,
     }
 
-    local ok, body = pcall(json.encode, envelope)
-    if not ok or type(body) ~= 'string' then
+    -- Events are joined as the JSON they were queued as, so a batch never
+    -- encodes its events a second time.
+    local ok, head = pcall(json.encode, envelope)
+    if not ok or type(head) ~= 'string' or head:sub(-1) ~= '}' then
         LogError('could not encode a batch of %d events; discarding it', #events)
         self.totals.dropped += #events
         self.unreportedDropped += #events
+        self:Journal('D ' .. table.concat(ids, ' '))
         return nil
     end
+    local body = head:sub(1, -2) .. ',"events":[' .. table.concat(events, ',') .. ']}'
 
     self.unreportedDropped = 0
-    return { body = body, count = #events, wrapped = wrapped }
+    self:Journal('B ' .. table.concat(ids, ',') .. ' ' .. body)
+    return { body = body, count = #events, ids = ids }
 end
 
 ---Signs the timestamp, nonce and body digest for replay protection.
@@ -260,8 +262,7 @@ function Transport:HandleResponse(flight, attemptId, status, responseBody)
         self.lastError = nil
         self.lastSuccessAt = UtcNow()
         self.totals.sent += receipt.accepted + receipt.duplicates
-        self.dirty = true
-        self:Checkpoint()
+        self:Journal('D ' .. table.concat(flight.ids, ' '))
 
         Debug('sent %d events (accepted %d, duplicates %d, rejected %d)',
             flight.count, receipt.accepted, receipt.duplicates, receipt.rejected)
@@ -275,8 +276,7 @@ function Transport:HandleResponse(flight, attemptId, status, responseBody)
         self.totals.dropped += flight.count
         self.unreportedDropped += flight.count
         self.lastError = ('HTTP %s rejected the batch'):format(status)
-        self.dirty = true
-        self:Checkpoint()
+        self:Journal('D ' .. table.concat(flight.ids, ' '))
         LogError('ingest rejected a batch with HTTP %s; %d events discarded. Response: %s',
             status, flight.count, tostring(responseBody):sub(1, 300))
         return
@@ -338,37 +338,18 @@ end
 ---Whether a request could be sent right now.
 ---@return boolean
 function Transport:ReadyToSend()
-    return not self.sending and self.nextAttemptAt <= GetGameTimer()
-end
-
----Nothing is about to be sent, so keep the spool fresh at a bounded rate:
----each checkpoint rewrites the whole queue synchronously, and during an
----outage the queue is at its largest.
-function Transport:CheckpointIfDue()
-    local interval = Config.batch.idleCheckpointInterval or 0
-    if self.lastCheckpointAt and GetGameTimer() - self.lastCheckpointAt < interval then return end
-    self:Checkpoint()
+    return not self.sending and not self.restoring and self.nextAttemptAt <= GetGameTimer()
 end
 
 ---Sends the next batch if one is due.
 ---@param force? boolean Ignore backoff, used on shutdown
 function Transport:Flush(force)
-    if self.sending then
-        self:CheckpointIfDue()
-        return
-    end
-
-    if not force and self.nextAttemptAt > GetGameTimer() then
-        self:CheckpointIfDue()
-        return
-    end
-
-    -- A damaged spool must not be overwritten, so nothing is sent until restart.
-    if self.storageBlocked then return end
+    -- Restored events go out first, so sending waits for the restore.
+    if self.sending or self.restoring then return end
+    if not force and self.nextAttemptAt > GetGameTimer() then return end
 
     local endpoint, key, signingSecret = self:Credentials()
     if not endpoint or not key then
-        self:CheckpointIfDue()
         if not self.credentialsWarned then
             Warn('missing credentials or refused endpoint. Use HTTPS and set "%s" and "%s" in server.cfg. Events remain queued.',
                 Config.endpointConvar, Config.keyConvar)
@@ -379,19 +360,26 @@ function Transport:Flush(force)
     self.credentialsWarned = false
 
     if not self.inFlight then self.inFlight = self:BuildFlight() end
-    if self.inFlight then
-        self.dirty = true
-        -- One write covers the queue and the new batch so a crash can replay it.
-        -- A failed write still sends: losing the replay copy beats losing delivery.
-        self:Checkpoint()
-        self:Send(endpoint, key, signingSecret)
-    end
+    if self.inFlight then self:Send(endpoint, key, signingSecret) end
 end
 
 function Transport:Start()
     if self.running then return end
-    self:Restore()
     self.running = true
+    self:OpenJournal()
+
+    CreateThread(function()
+        while self.restoring and self.running do
+            Wait(self:RestoreStep() == 'loading' and 50 or 0)
+        end
+    end)
+
+    CreateThread(function()
+        while self.running do
+            Wait(JOURNAL_INTERVAL)
+            self:WriteJournal()
+        end
+    end)
 
     CreateThread(function()
         while self.running do
@@ -401,13 +389,13 @@ function Transport:Start()
     end)
 end
 
----Checkpoint and attempt a final flush. onResourceStop does not guarantee
----that an asynchronous request will complete.
+---Attempt a final flush and save what is still pending. onResourceStop does
+---not guarantee that an asynchronous request will complete.
 function Transport:Stop()
     if not self.running then return end
     self.running = false
-    self:Checkpoint()
     self:Flush(true)
+    self:CloseJournal()
 end
 
 ---@return table
@@ -428,95 +416,143 @@ function Transport:Status()
         schemaVersion = SchemaVersion,
         bootId = self.bootId,
         totals = self.totals,
-        storageError = self.storageError,
+        storageError = self:StorageError(),
         recovered = self.recovered,
     }
 end
 
----Synchronously checkpoint the queue and in-flight body.
----A failed write is reported through Status and retried on the next flush;
----only an unreadable spool (storageBlocked) stops sending.
----@return boolean ok
-function Transport:Checkpoint()
-    if Config.persistence == false then return true end
-    if self.storageBlocked then return false end
-    if not self.dirty then return true end
-
-    local queued = {}
-    for index = self.queue.head, self.queue.tail do queued[#queued + 1] = self.queue.items[index] end
-
-    local encoded, snapshot = pcall(json.encode, { v = 1, queued = queued, flight = self.inFlight,
-        dropped = self.unreportedDropped + self.queue.dropped })
-
-    local ok, result = false, nil
-    if encoded then
-        ok, result = pcall(function() return exports[GetCurrentResourceName()]:SavePendingLogs(snapshot) end)
-    end
-    if not ok or not result or not result.ok then
-        self.storageError = 'Cannot checkpoint pending logs; check disk space and permissions'
-        local now = GetGameTimer()
-        if not self.storageWarnedAt or now - self.storageWarnedAt >= 60000 then
-            self.storageWarnedAt = now
-            Warn('%s', self.storageError)
-        end
-        return false
-    end
-
-    self.storageError = nil
-    self.dirty = false
-    self.lastCheckpointAt = GetGameTimer()
-    return true
+---Records a journal line. They reach store.js in one hand-off per interval.
+---@param record string
+function Transport:Journal(record)
+    if Config.persistence == false or self.journalFailed then return end
+    self.journal[#self.journal + 1] = record
 end
 
----Restore pending events. An unreadable or invalid spool blocks sending
----and remains on disk for recovery.
-function Transport:Restore()
-    if Config.persistence == false then return end
+---@param reason any
+function Transport:JournalFailed(reason)
+    self.journalFailed = true
+    self.journalOpen = false
+    self.journal = {}
+    self.storageError = 'Pending-log journal unavailable; events are kept in memory only'
+    Warn('%s (%s)', self.storageError, tostring(reason))
+end
 
-    local ok, result = pcall(function() return exports[GetCurrentResourceName()]:LoadPendingLogs() end)
-    if not ok or not result or result.error then
-        self.storageError = 'Pending-log storage cannot be read; preserve the spool and repair it'
-        self.storageBlocked = true
-        Warn('%s', self.storageError)
+---@return string|nil
+function Transport:TakeJournal()
+    local dropped = self.unreportedDropped + self.queue.dropped
+    if dropped ~= self.journaledDropped then
+        self.journaledDropped = dropped
+        self.journal[#self.journal + 1] = 'U ' .. dropped
+    end
+    if #self.journal == 0 then return nil end
+    local chunk = table.concat(self.journal, '\n')
+    self.journal = {}
+    return chunk
+end
+
+---Hands the records since the last call to store.js, which writes them in
+---the background.
+function Transport:WriteJournal()
+    if not self.journalOpen then return end
+    local chunk = self:TakeJournal()
+    if not chunk then return end
+    local ok, err = pcall(function() return journalStore():AppendJournal(chunk) end)
+    if not ok then self:JournalFailed(err) end
+end
+
+function Transport:CloseJournal()
+    if not self.journalOpen then return end
+    local chunk = self:TakeJournal()
+    self.journalOpen = false
+    local ok, result = pcall(function() return journalStore():CloseJournal(chunk) end)
+    if not ok or (type(result) == 'table' and result.error) then
+        Warn('pending logs could not be saved at shutdown: %s', tostring(ok and result.error or result))
+    end
+end
+
+---@return string|nil
+function Transport:StorageError()
+    if self.storageError or not self.journalOpen then return self.storageError end
+    local ok, status = pcall(function() return journalStore():JournalStatus() end)
+    if ok and type(status) == 'table' and type(status.error) == 'string' then return status.error end
+    return nil
+end
+
+---Starts reading the journal in the background. Events queued meanwhile are
+---journaled as usual and sent after the restored ones.
+function Transport:OpenJournal()
+    if Config.persistence == false or self.journalFailed then return end
+    local ok, err = pcall(function() return journalStore():OpenJournal() end)
+    if not ok then
+        self:JournalFailed(err)
         return
     end
-    if not result.data then return end
+    self.journalOpen = true
+    self.restoring = true
+    self.restoredItems = {}
+end
 
-    local decoded, snapshot = pcall(json.decode, result.data)
-    if not decoded or not validSnapshot(snapshot) then
-        self.storageError = 'Invalid pending-log snapshot; preserve the spool and repair it'
-        self.storageBlocked = true
-        Warn('%s', self.storageError)
-        return
+---Takes one bounded slice of the restored events.
+---@return string state loading, more or done
+function Transport:RestoreStep()
+    if not self.restoring then return 'done' end
+    local ok, reply = pcall(function() return journalStore():TakeRestoredLogs(RESTORE_SLICE) end)
+    if not ok or type(reply) ~= 'table' then
+        self:JournalFailed(ok and 'no reply' or reply)
+        self:FinishRestore()
+        return 'done'
+    end
+    if reply.state == 'loading' then return 'loading' end
+
+    if type(reply.flight) == 'table' then self.restoredFlight = reply.flight end
+    if nonnegativeInteger(reply.dropped) then
+        self.unreportedDropped += reply.dropped
+    end
+    if nonnegativeInteger(reply.skipped) and reply.skipped > 0 then
+        Warn('skipped %d damaged pending-log records', reply.skipped)
+    end
+    if type(reply.notice) == 'string' then Warn('%s', reply.notice) end
+
+    local items = self.restoredItems
+    for _, entry in ipairs(reply.events or {}) do
+        local id, encoded = entry[1], entry[2]
+        if type(id) == 'string' and type(encoded) == 'string' then
+            items[#items + 1] = { id = id, json = encoded, bytes = #encoded + 1 }
+        end
     end
 
-    local existing = {}
-    while self.queue:Size() > 0 do existing[#existing + 1] = self.queue:Pop() end
+    if reply.done then
+        self:FinishRestore()
+        return 'done'
+    end
+    return 'more'
+end
+
+---Puts restored events ahead of the ones queued since the start.
+function Transport:FinishRestore()
+    local restored = self.restoredItems or {}
+    local flight = self.restoredFlight
+    self.restoredItems = nil
+    self.restoredFlight = nil
+
+    local current = self.queue
     self.queue = Queue.new()
+    self.queue.dropped = current.dropped
     self.queuedBytes = 0
-
-    for _, item in ipairs(snapshot.queued) do
+    for _, item in ipairs(restored) do
         self.queue:Push(item, math.huge)
-        self.queuedBytes = self.queuedBytes + item.bytes
+        self.queuedBytes += item.bytes
     end
-    self.inFlight = snapshot.flight
-    self.unreportedDropped = (snapshot.dropped or 0) + self.unreportedDropped
-    self.recovered = self.queue:Size() + (self.inFlight and self.inFlight.count or 0)
-
-    for _, item in ipairs(existing) do
+    while current:Size() > 0 do
+        local item = current:Pop()
         self.queue:Push(item, math.huge)
-        self.queuedBytes = self.queuedBytes + item.bytes
+        self.queuedBytes += item.bytes
     end
 
-    -- Apply current queue limits to restored events.
-    while self.queue:Size() > Config.batch.maxQueue
-        or self.queuedBytes > (Config.batch.maxQueueBytes or 8388608) do
-        local discarded = self.queue:Pop()
-        if not discarded then break end
-        self.queuedBytes = math.max(0, self.queuedBytes - discarded.bytes)
-        self.queue.dropped = self.queue.dropped + 1
-        self.totals.dropped = self.totals.dropped + 1
+    if flight and type(flight.body) == 'string' and type(flight.ids) == 'table' and #flight.ids > 0 then
+        self.inFlight = { body = flight.body, count = #flight.ids, ids = flight.ids }
     end
-
-    self.dirty = true
+    self.recovered = #restored + (self.inFlight and self.inFlight.count or 0)
+    self:TrimQueue()
+    self.restoring = false
 end
