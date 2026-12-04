@@ -23,5 +23,6 @@ dist/
 __pycache__/
 *.pyc
 
-# Private durable pending-event spool (never ship customer logs)
+# Private durable pending-event journal (never ship customer logs)
 .vanishlogs-spool.json*
+.vanishlogs-journal*

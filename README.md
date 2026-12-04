@@ -153,20 +153,29 @@ Everything else is up to your own resources and the exports above.
 
 ## Durability
 
-Pending events are checkpointed to a private `.vanishlogs-spool.json` in the
-resource directory, before each send, on the flush interval, and at shutdown. A
-restart restores pending events and the exact in-flight body; the API
-deduplicates on event id, so a replayed batch is stored once. If a checkpoint
-write fails, sending carries on and the error shows under `storage` in
-`vanishlogs status`; a crash before the next good write can then lose the batch
-that was in flight. A sudden crash can
-still lose events queued since the last checkpoint — normally up to two seconds,
-and up to `batch.idleCheckpointInterval` (10 s) while the API is unreachable.
+Pending events are journaled to a private `.vanishlogs-journal.log` in the
+resource directory. Each event is appended once when it is queued, and a short
+record marks it done once it is sent, rejected or dropped, so the cost does not
+grow with the queue: a full queue during a long outage is no slower than an
+empty one. All disk work (writes, fsync and the occasional compaction that keeps
+the file small) runs in the background on Node's thread pool, never on the
+server thread. At shutdown, whatever has not reached the journal yet is saved to
+`.vanishlogs-journal.tail`, which the next start merges in.
 
-Keep the resource directory writable, and keep the spool when upgrading or
-moving the resource. **Never distribute the spool**: it contains customer event
-data. Checkpoint writes are synchronous, which is why they are bounded while a
-request is in flight or retrying rather than taken per event.
+A restart restores pending events and the exact in-flight body; the API
+deduplicates on event id, so a replayed batch is stored once. Restored events are
+handed back in small slices across server ticks, and they are sent before events
+queued since the start. If a write fails, sending carries on and the error shows
+under `storage` in `vanishlogs status`; the journal is rewritten from memory once
+the disk recovers. A sudden crash can still lose the last half second of events.
+
+The single-file `.vanishlogs-spool.json` used before 1.6 is converted on the
+first start and then deleted. One that cannot be read is kept as
+`.vanishlogs-spool.json.damaged` and logging carries on without it.
+
+Keep the resource directory writable, and keep the journal when upgrading or
+moving the resource. **Never distribute the journal**: it contains customer
+event data.
 
 ## Volume on large servers
 

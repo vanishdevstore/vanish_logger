@@ -26,10 +26,6 @@ Config = {
         maxQueue = 5000,
         maxQueueBytes = 8388608, -- 8 MiB
         maxBodyBytes = 900000,   -- under the API's 1 MiB limit, with headroom
-        -- ms between spool rewrites while a request is in flight or retrying.
-        -- Each rewrite serialises the whole queue on the server thread, so an
-        -- outage costs one every 10 s instead of one per event.
-        idleCheckpointInterval = 10000,
     },
 
     -- Repeats of the same event (same player, action, item, reason, script and
@@ -48,8 +44,9 @@ Config = {
     -- 0 disables it.
     perPlayerPerMinute = 300,
 
-    -- Checkpoint pending events to disk so a restart does not lose them.
-    -- A crash can still lose events queued since the last checkpoint.
+    -- Journal pending events to disk so a restart does not lose them. Disk
+    -- work runs in the background and never holds up the server thread. A
+    -- crash can still lose the last half second of events.
     persistence = true,
 
     retry = {

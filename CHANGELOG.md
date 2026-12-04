@@ -5,6 +5,30 @@ All notable changes to this resource are documented here. This project follows
 `fxmanifest.lua` is the source of truth; merging a bump to `main` publishes a
 release.
 
+## 1.6.0
+
+### Fixed
+
+- The logger no longer stalls the server while the API is unreachable. Every
+  checkpoint used to encode the whole pending queue and rewrite it to disk on the
+  server thread: with 5000 events queued that froze the server for about 270 ms
+  every 10 seconds and before every retry, and players timed out. Pending events
+  now go to an append-only journal: each event is written once, the disk work runs
+  in the background, and no step costs more as the queue grows. A batch's body is
+  joined from the JSON its events were queued as instead of being encoded again.
+- A restart restores pending events in small slices across server ticks instead
+  of decoding the whole spool in one go.
+
+### Changed
+
+- Pending events live in `.vanishlogs-journal.log` (plus a
+  `.vanishlogs-journal.tail` written at shutdown). An existing
+  `.vanishlogs-spool.json` is converted on the first start and deleted. An
+  unreadable one is kept as `.vanishlogs-spool.json.damaged` and no longer stops
+  sending.
+- `batch.idleCheckpointInterval` is gone: there are no checkpoints left to space
+  out.
+
 ## 1.5.0
 
 ### Added
